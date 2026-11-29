@@ -223,12 +223,66 @@ local function queueSelf()
     return false
 end
 
+local function fetchServerPage(url)
+    local req
+
+    if type(syn) == "table" and type(syn.request) == "function" then
+        req = syn.request
+    elseif type(http) == "table" and type(http.request) == "function" then
+        req = http.request
+    elseif type(http_request) == "function" then
+        req = http_request
+    elseif type(request) == "function" then
+        req = request
+    end
+
+    if req then
+        local ok, response = pcall(req, {
+            Url = url,
+            Method = "GET",
+            Headers = { ["Accept"] = "application/json" }
+        })
+        if not ok then
+            return nil, "executor request: " .. tostring(response)
+        end
+
+        if type(response) == "string" then
+            return response
+        end
+        if type(response) ~= "table" then
+            return nil, "empty executor response"
+        end
+
+        local code = tonumber(response.StatusCode or response.Status or response.status_code)
+        local body = response.Body or response.body
+        if code and (code < 200 or code >= 300) then
+            return nil, "HTTP " .. tostring(code) .. (type(body) == "string" and (": " .. body:sub(1, 100)) or "")
+        end
+        if type(body) ~= "string" or body == "" then
+            return nil, "executor returned no body"
+        end
+        return body
+    end
+
+    local ok, body = pcall(function()
+        return game:HttpGet(url)
+    end)
+    if not ok then
+        return nil, "game:HttpGet: " .. tostring(body)
+    end
+    if type(body) ~= "string" or body == "" then
+        return nil, "game:HttpGet returned empty body"
+    end
+    return body
+end
+
 local function servers()
     local list, seen = {}, {}
     local cursor = nil
     local pages, failures = 0, 0
-    local maxPages = 10
+    local maxPages = C.MaxServerPages or 10
     local maxRetries = 3
+    S.lastError = nil
 
     repeat
         local query = ("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&limit=100")
@@ -237,29 +291,33 @@ local function servers()
             query ..= "&cursor=" .. HttpService:UrlEncode(cursor)
         end
 
-        local body
+        local body, requestError
         for attempt = 1, maxRetries do
-            local ok, result = pcall(function()
-                return game:HttpGet(query)
-            end)
-            if ok and type(result) == "string" and #result > 0 then
-                body = result
-                break
-            end
+            body, requestError = fetchServerPage(query)
+            if body then break end
             failures += 1
-            task.wait(0.35 * attempt)
+            task.wait(0.4 * attempt)
         end
 
         if not body then
-            S.lastError = "request failed"
+            S.lastError = requestError or "request failed"
             break
         end
 
         local decoded, data = pcall(function()
             return HttpService:JSONDecode(body)
         end)
-        if not decoded or type(data) ~= "table" or type(data.data) ~= "table" then
-            S.lastError = "bad server response"
+        if not decoded or type(data) ~= "table" then
+            S.lastError = "invalid JSON: " .. tostring(data)
+            break
+        end
+        if data.errors then
+            local first = data.errors[1]
+            S.lastError = "Roblox API: " .. tostring(first and (first.message or first.code) or "returned errors")
+            break
+        end
+        if type(data.data) ~= "table" then
+            S.lastError = "Roblox API response missing data"
             break
         end
 
@@ -291,7 +349,6 @@ local function servers()
     S.pages = pages
     S.serverCount = #list
     S.requestFailures = failures
-    if #list > 0 then S.lastError = nil end
 
     table.sort(list, function(a, b)
         local ap, bp = tonumber(a.playing) or math.huge, tonumber(b.playing) or math.huge
