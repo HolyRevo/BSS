@@ -397,7 +397,7 @@ end)
 -- bind SOURCE so queue_on_teleport has the full script
 -- (this file itself)
 SOURCE = [[
-loadstring(game:HttpGet("https://raw.githubusercontent.com/HolyRevo/BSS/main/BSS.lua"))()
+loadstring(game:HttpGet("https://raw.githubusercontent.com/HolyRevo/BSS/refs/heads/main/BSS.lua"))()
 ]]
 
 -- if you don't host it, use local autoexec / save the script in your executor's autoexec folder instead.
