@@ -23,6 +23,7 @@ local C = {
     MaxPlr = 18,
     MinLoot = 10,
     Tween = 28,
+    MaxServerPages = 10,
     Fields = {
         ["Sunflower Field"] = true,
         ["Dandelion Field"] = true,
@@ -49,7 +50,11 @@ local S = {
     busy = false,
     status = "boot",
     found = 0,
-    last = "-"
+    last = "-",
+    pages = 0,
+    serverCount = 0,
+    requestFailures = 0,
+    lastError = nil
 }
 
 local FieldOrder = {
@@ -219,24 +224,83 @@ local function queueSelf()
 end
 
 local function servers()
-    local list, cursor = {}, ""
-    for _ = 1, 2 do
-        local url = ("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&limit=100&cursor=%s")
-            :format(PlaceId, cursor)
-        local ok, body = pcall(function() return game:HttpGet(url) end)
-        if not ok then break end
-        local data = HttpService:JSONDecode(body)
-        if not data or not data.data then break end
-        for _, s in ipairs(data.data) do
-            if s.id and s.id ~= game.JobId and s.playing and s.playing <= C.MaxPlr then
-                table.insert(list, s)
+    local list, seen = {}, {}
+    local cursor = nil
+    local pages, failures = 0, 0
+    local maxPages = 10
+    local maxRetries = 3
+
+    repeat
+        local query = ("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&limit=100")
+            :format(PlaceId)
+        if cursor then
+            query ..= "&cursor=" .. HttpService:UrlEncode(cursor)
+        end
+
+        local body
+        for attempt = 1, maxRetries do
+            local ok, result = pcall(function()
+                return game:HttpGet(query)
+            end)
+            if ok and type(result) == "string" and #result > 0 then
+                body = result
+                break
+            end
+            failures += 1
+            task.wait(0.35 * attempt)
+        end
+
+        if not body then
+            S.lastError = "request failed"
+            break
+        end
+
+        local decoded, data = pcall(function()
+            return HttpService:JSONDecode(body)
+        end)
+        if not decoded or type(data) ~= "table" or type(data.data) ~= "table" then
+            S.lastError = "bad server response"
+            break
+        end
+
+        pages += 1
+        for _, server in ipairs(data.data) do
+            local id = server.id
+            local playing = tonumber(server.playing)
+            local capacity = tonumber(server.maxPlayers)
+            if type(id) == "string"
+                and id ~= game.JobId
+                and not seen[id]
+                and playing
+                and capacity
+                and playing < capacity
+                and playing <= C.MaxPlr then
+                seen[id] = true
+                table.insert(list, server)
             end
         end
-        if not data.nextPageCursor or data.nextPageCursor == "" then break end
+
         cursor = data.nextPageCursor
-        task.wait(0.08)
-    end
-    table.sort(list, function(a, b) return a.playing < b.playing end)
+        if type(cursor) ~= "string" or cursor == "" then
+            cursor = nil
+        else
+            task.wait(0.15)
+        end
+    until not cursor or pages >= maxPages
+
+    S.pages = pages
+    S.serverCount = #list
+    S.requestFailures = failures
+    if #list > 0 then S.lastError = nil end
+
+    table.sort(list, function(a, b)
+        local ap, bp = tonumber(a.playing) or math.huge, tonumber(b.playing) or math.huge
+        if ap == bp then
+            return (tonumber(a.maxPlayers) or 0) > (tonumber(b.maxPlayers) or 0)
+        end
+        return ap < bp
+    end)
+
     return list
 end
 
@@ -245,7 +309,7 @@ local function hop()
     S.status = "hop"
     local list = servers()
     if #list == 0 then
-        S.status = "no srv"
+        S.status = S.lastError and "api error" or "no srv"
         return
     end
 
@@ -389,7 +453,7 @@ end
 task.spawn(function()
     while gui.Parent do
         st.Text = "status  " .. S.status
-        info.Text = ("found %d  |  %s"):format(S.found, S.last)
+        info.Text = ("found %d | %s | srv %d/%d"):format(S.found, S.last, S.serverCount, S.pages)
         task.wait(0.35)
     end
 end)
